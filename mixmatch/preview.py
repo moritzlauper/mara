@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -79,6 +80,10 @@ class RestoreFailed(RuntimeError):
     pass
 
 
+class UnusableRecording(RuntimeError):
+    """Live delivered a preview recording, but it is silent or too short."""
+
+
 def audio_path(snapshot: str) -> str:
     return os.path.splitext(snapshot)[0] + ".wav"
 
@@ -144,6 +149,24 @@ def _sleep_taps(live) -> None:
         live.batch(changes)
 
 
+def read_recording(path: str, seconds: float, wait: float = 8.0):
+    """Read Live's recording of `seconds`. Live can report the clip as recorded while the WAV is still being
+    finished on disk (missing, locked or with a short header), so a file that is unreadable or too short is read
+    again for up to `wait` seconds. A complete but silent file is returned at once: waiting does not change it."""
+    import soundfile as sf
+
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            data, rate = sf.read(path, always_2d=True)
+            if len(data) >= rate * seconds * 0.9 or time.monotonic() >= deadline:
+                return data, rate
+        except (OSError, RuntimeError) as e:          # soundfile's errors are RuntimeErrors
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"cannot read Live's preview recording ({os.path.basename(path)}): {e}") from e
+        time.sleep(0.5)
+
+
 def render(live, snapshot: str, start: float, length: float, log=print, *, silent: bool = True,
            keep_taps_off: bool = False) -> dict:
     """Temporarily recall the snapshot, record it silently, then restore the set.
@@ -186,12 +209,14 @@ def render(live, snapshot: str, start: float, length: float, log=print, *, silen
             cap = capture_begin(live, length)
         path = capture_end(live, cap, timeout=(length + 4) * 60 / current["tempo"] + 20)
         if path is None:
-            raise RuntimeError("preview recording did not finish")
-        data, sr = sf.read(path, always_2d=True)
+            raise RuntimeError("Live did not finish the preview recording in time")
+        data, sr = read_recording(path, length * 60 / current["tempo"])
         peak = float(np.max(np.abs(data))) if data.size else 0.0
-        seconds = len(data) / sr
-        if not np.isfinite(data).all() or peak < 1e-5 or seconds < length * 60 / current["tempo"] * 0.9:
-            raise RuntimeError(f"preview recording is silent or incomplete ({seconds:.2f} s, peak {peak:.6f})")
+        seconds, expected = len(data) / sr, length * 60 / current["tempo"]
+        if seconds < expected * 0.9:
+            raise UnusableRecording(f"Live recorded only {seconds:.1f} of {expected:.1f} s for the preview")
+        if not np.isfinite(data).all() or peak < 1e-5:
+            raise UnusableRecording("Live recorded silence for the preview (Resampling input)")
         dest = audio_path(snapshot)
         sf.write(dest + ".part", data, sr, format="WAV", subtype="PCM_24")
         os.replace(dest + ".part", dest)
@@ -253,9 +278,7 @@ def repair(log_dir="runs", log=print):
             if not available(log_dir)[which]:
                 try:
                     render(live, snapshot, (meta["start_bar"]-1)*4, meta["bars"]*4, log, keep_taps_off=True)
-                except RuntimeError as e:
-                    if "silent or incomplete" not in str(e):
-                        raise
+                except UnusableRecording:
                     # Some Live routing drivers also silence Resampling when the
                     # hardware output is disconnected. Preserve a usable A/B
                     # recording by retrying once with the output audible.

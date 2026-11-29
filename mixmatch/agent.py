@@ -1079,8 +1079,17 @@ class Agent(SolverFlow):
             raise
         except Exception as e:
             self.log(f"Audio preview unavailable: {e}")
+            self._preview_problem = str(e) or type(e).__name__
             workflow.update(error=str(e))
             return False
+
+    def preview_failure(self, advice: str) -> str:
+        """The run's error for a missing original preview, with the recorder's reason: without it the interface
+        only says the preview is missing, and the cause stays in the log on the user's machine."""
+        cause = getattr(self, "_preview_problem", None)
+        if cause:
+            return f"The original preview could not be recorded: {cause.rstrip('.')}. {advice}"
+        return f"The original preview is missing. {advice}"
 
     def snapshot_state(self, main_volume: float | None) -> dict:
         """Temporary output muting is not a mix change in the before/after snapshots."""
@@ -1232,7 +1241,7 @@ class Agent(SolverFlow):
                 self._preview_region = (main[0][1], min(main[0][2], 64.0))
                 self.analysis_step("preview", "Recording your original for Before and After")
                 if not self.record_preview(os.path.join(self.s.log_dir, self._before_file), *self._preview_region):
-                    raise RuntimeError("The original preview is missing. Check the audio connection and analyse again.")
+                    raise RuntimeError(self.preview_failure("Check the audio connection and analyse again."))
                 self.analysis_step("done", "Analysis complete")
                 self._awaiting_references = True
                 return
@@ -1245,7 +1254,7 @@ class Agent(SolverFlow):
         self._preview_region = (main[0][1], min(main[0][2], 64.0))
         self.analysis_step("preview", "Recording your original for Before and After")
         if not self.record_preview(os.path.join(self.s.log_dir, self._before_file), *self._preview_region):
-            raise RuntimeError("The original preview is missing. A playable recording is required before mixing.")
+            raise RuntimeError(self.preview_failure("A playable recording is required before mixing."))
         self.analysis_step("done", "Analysis complete")
         if self.s.finish_early:
             self.log("Skipping remaining validation · recording the current accepted mix.")

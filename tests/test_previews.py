@@ -266,3 +266,27 @@ def test_preview_passes_exact_start_to_supported_bridge(tmp_path, monkeypatch):
     meta = preview.render(live, path, 64, 4, log=lambda *_: None)
     assert starts == [64]
     assert meta['aligned_start'] is True
+
+
+def test_a_recording_live_is_still_writing_is_read_again(tmp_path, monkeypatch):
+    import soundfile as sf
+
+    full = write_audio(str(tmp_path / "full.wav"), seconds=2)
+    real_read, calls = sf.read, []
+
+    def read(path, **kwargs):
+        calls.append(path)
+        if len(calls) == 1:
+            raise RuntimeError("Error opening 'capture.wav': System error.")   # still locked by Live
+        data, rate = real_read(full, **kwargs)
+        return (data[:rate // 2], rate) if len(calls) == 2 else (data, rate)  # header not final yet
+
+    monkeypatch.setattr(sf, "read", read)
+    monkeypatch.setattr(preview.time, "sleep", lambda _: None)
+    data, rate = preview.read_recording(str(tmp_path / "capture.wav"), 2.0)
+    assert len(data) == 2 * rate and len(calls) == 3
+
+
+def test_an_unreadable_recording_names_the_file(tmp_path):
+    with pytest.raises(RuntimeError, match="cannot read Live's preview recording \\(missing.wav\\)"):
+        preview.read_recording(str(tmp_path / "missing.wav"), 2.0, wait=0)

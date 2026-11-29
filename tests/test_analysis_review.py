@@ -100,3 +100,23 @@ def test_reviewed_roles_are_used_before_the_first_mixing_pass(tmp_path, monkeypa
     agent._before_file = 'before.json'
     agent._run(env.now()-1)  # preparation/review completes, mixing deadline already elapsed
     assert agent.roles[key].role == 'pad' and agent.roles[key].priority == 1
+
+
+def test_a_failed_original_preview_names_the_recorders_reason(tmp_path, monkeypatch):
+    from mixmatch import agent as agent_mod, preview
+    from mixmatch.agent import Agent, Settings
+    from mixmatch.planner import RulePlanner
+    from mixmatch.sim import demo_project
+    song, hub, env, live = demo_project()
+    env.wait(5)
+    agent = Agent(live, hub, RulePlanner(), Settings(review_references=True, log_dir=str(tmp_path)),
+                  env=env, log=lambda *_: None)
+    agent.understand()
+    monkeypatch.setattr(agent, '_prepare', lambda *args: [('Main', 0, 16)])
+    monkeypatch.setattr(agent_mod, 'RealEnv', type(env))   # record like in Live, not skipped as in a simulator
+    def render(*args, **kwargs):
+        raise preview.UnusableRecording("Live recorded silence for the preview (Resampling input)")
+    monkeypatch.setattr(preview, 'render', render)
+    agent._before_file = 'before.json'
+    with pytest.raises(RuntimeError, match='could not be recorded: Live recorded silence for the preview'):
+        agent._run(env.now() + 600)
