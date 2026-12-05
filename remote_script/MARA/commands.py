@@ -543,6 +543,100 @@ class Commands:
                         out.append([key, n.pitch, round(t, 4), round(n.duration, 4), n.velocity])
         return {"notes": out}
 
+    # ── MIDI clips: read and rewrite the notes of one track ─────────────────
+    def _note_clips(self, req):
+        """The MIDI clips a note command works on, with the song beat of clip time 0 for each.
+
+        Arrangement (default): every MIDI clip of the track overlapping [start, end). Session: the clip in
+        `slot`, where times are clip beats (offset 0).
+        """
+        track = self._track(req["track"])
+        slot = req.get("slot")
+        if slot is not None:
+            slots = list(getattr(track, "clip_slots", []))
+            slot = int(slot)
+            if not 0 <= slot < len(slots) or not slots[slot].has_clip or not slots[slot].clip.is_midi_clip:
+                raise CommandError("no MIDI clip in slot %d of %s" % (slot, track.name))
+            return track, [(slots[slot].clip, 0.0)]
+        if getattr(track, "has_midi_input", True) is False:
+            raise CommandError("%s is not a MIDI track" % track.name)
+        start, end = float(req.get("start", 0.0)), float(req.get("end", 1e9))
+        clips = [(c, float(c.start_time) - float(c.start_marker)) for c in getattr(track, "arrangement_clips", [])
+                 if c.is_midi_clip and c.end_time > start and c.start_time < end]
+        return track, sorted(clips, key=lambda x: float(x[0].start_time))
+
+    def clip_notes(self, req):
+        """Notes of a track's MIDI clips as [pitch, start, duration, velocity, mute]: arrangement clips in song
+        beats within [start, end), or the session clip in `slot` in clip beats."""
+        track, clips = self._note_clips(req)
+        session = req.get("slot") is not None
+        start, end = float(req.get("start", 0.0)), float(req.get("end", 1e9))
+        out = []
+        for clip, off in clips:
+            lo, hi = float(clip.start_marker), float(clip.end_marker)
+            notes = []
+            for n in clip.get_notes_extended(0, 128, lo, hi - lo):
+                t = float(n.start_time) + off
+                if session or (start <= t < end and t < float(clip.end_time)):
+                    notes.append([int(n.pitch), round(t, 4), round(float(n.duration), 4), int(round(n.velocity)),
+                                  bool(getattr(n, "mute", False))])
+            notes.sort(key=lambda x: (x[1], x[0]))
+            info = {"name": getattr(clip, "name", ""), "looping": bool(getattr(clip, "looping", False)),
+                    "notes": notes}
+            if session:
+                info["length"] = round(float(getattr(clip, "length", hi - lo)), 4)
+            else:
+                info.update(start=round(float(clip.start_time), 4), end=round(float(clip.end_time), 4))
+            out.append(info)
+        return {"track": track.name, "clips": out}
+
+    def set_clip_notes(self, req):
+        """Replace the notes that start in [start, end) by `notes` = [[pitch, start, duration, velocity], …].
+
+        Arrangement: song beats, each note goes into the clip it starts in; notes outside every clip are
+        returned, not created. Session (`slot`): clip beats of that clip. keep=true adds without removing.
+        One undo step in Live.
+        """
+        track, clips = self._note_clips(req)
+        if not clips:
+            raise CommandError("no MIDI clip on %s between beat %s and %s" % (track.name, req.get("start"), req.get("end")))
+        session = req.get("slot") is not None
+        start, end = float(req["start"]), float(req["end"])
+        notes = [list(n) for n in req.get("notes") or []]
+        placed, added, removed = set(), 0, 0
+        begin, finish = getattr(self.song, "begin_undo_step", None), getattr(self.song, "end_undo_step", None)
+        if begin:
+            begin()
+        try:
+            for clip, off in clips:
+                if session:
+                    s_lo, s_hi = start, end
+                else:
+                    s_lo, s_hi = max(start, float(clip.start_time)), min(end, float(clip.end_time))
+                    if s_hi <= s_lo:
+                        continue
+                c_lo, c_hi = s_lo - off, s_hi - off
+                if not req.get("keep"):
+                    removed += len(list(clip.get_notes_extended(0, 128, c_lo, c_hi - c_lo)))
+                    _remove_notes(clip, c_lo, c_hi - c_lo)
+                batch = []
+                for i, n in enumerate(notes):
+                    if i in placed or not s_lo <= float(n[1]) < s_hi:
+                        continue
+                    placed.add(i)
+                    pitch = max(0, min(127, int(n[0])))
+                    duration = max(1.0 / 128, float(n[2]))
+                    velocity = max(1.0, min(127.0, float(n[3]) if len(n) > 3 and n[3] is not None else 100.0))
+                    batch.append((pitch, float(n[1]) - off, duration, velocity))
+                if batch:
+                    _add_notes(clip, batch)
+                    added += len(batch)
+        finally:
+            if finish:
+                finish()
+        return {"track": track.name, "removed": removed, "added": added,
+                "outside_clips": [notes[i] for i in range(len(notes)) if i not in placed]}
+
     # ── capturing the master (for listening with CLAP) ──────────────────────
     def preview_output(self, req):
         """Temporarily disconnect hardware output without muting the recorded signal."""
@@ -761,3 +855,32 @@ class Commands:
         if fn is None:
             raise CommandError("unknown command %r" % cmd)
         return fn(req)
+
+
+class _Note(object):
+    """Stand-in for Live.Clip.MidiNoteSpecification outside Live (tests)."""
+
+    def __init__(self, pitch, start_time, duration, velocity=100.0, mute=False):
+        self.pitch, self.start_time, self.duration, self.velocity, self.mute = pitch, start_time, duration, velocity, mute
+
+
+def _add_notes(clip, notes):
+    """Add (pitch, time, duration, velocity) in clip beats: Live 11+ add_new_notes, Live 10 set_notes."""
+    if hasattr(clip, "add_new_notes"):
+        try:
+            import Live
+            spec = Live.Clip.MidiNoteSpecification
+        except Exception:
+            spec = _Note
+        clip.add_new_notes(tuple(spec(pitch=p, start_time=t, duration=d, velocity=v, mute=False)
+                                 for p, t, d, v in notes))
+    else:
+        clip.set_notes(tuple((p, t, d, v, False) for p, t, d, v in notes))
+
+
+def _remove_notes(clip, from_time, time_span):
+    """Remove every note that starts in [from_time, from_time + time_span) (clip beats)."""
+    if hasattr(clip, "remove_notes_extended"):
+        clip.remove_notes_extended(0, 128, from_time, time_span)
+    else:
+        clip.remove_notes(from_time, 0, time_span, 128)
