@@ -9,8 +9,32 @@ let selected='before', baseAudio='', audioId='', hiddenAudio=false, changeTab='k
 const player=$('player'); player.volume=.5;
 const monitorPlayer=$('monitor-player');monitorPlayer.volume=1;
 const referencePlayer=$('reference-player');referencePlayer.volume=.5;
-function protectPlayback(audio,other){audio.onplay=()=>{other.pause();if(audio!==referencePlayer)referencePlayer.pause();if(state?.output?.silent===false){audio.pause();api('/api/output',{silent:true,current:true}).then(r=>{state.output=r;audio.play().catch(()=>{});}).catch(e=>message(e.message,true));}};}
-protectPlayback(monitorPlayer,player);protectPlayback(player,monitorPlayer);protectPlayback(referencePlayer,player);referencePlayer.addEventListener('play',()=>monitorPlayer.pause());
+function monitoringRun() {
+ const w=state?.workflow;
+ return state?.active && ['preparing','analysing','reviewing','mixing'].includes(w?.status) ? w.id : null;
+}
+async function previewOutput(silent,equal=false) {
+ const run=monitoringRun();
+ if(!run)return null;
+ const result=await api('/api/output',{silent,equal,monitor_run:run});
+ if(result.skipped || monitoringRun()!==run)return null;
+ state.output=result;
+ return result.match;
+}
+for(const audio of [player,monitorPlayer,referencePlayer]){
+ let gating=false;
+ audio.onplay=async()=>{
+  for(const other of [player,monitorPlayer,referencePlayer])if(other!==audio)other.pause();
+  if(!gating && monitoringRun() && state.output?.silent===false){
+   gating=true;
+   const muted=audio.muted;
+   audio.muted=true;
+   try{await previewOutput(true);}
+   catch(e){audio.pause();message(e.message,true);}
+   finally{audio.muted=muted;gating=false;}
+  }
+ };
+}
 async function api(path, body, method='POST') {
  const response=await fetch(path,{method:body === undefined && method==='POST'?'GET':method,headers:body !== undefined && method!=='PUT'?{'Content-Type':'application/json'}:{},body:body === undefined?undefined:method==='PUT'?body:JSON.stringify(body)});
  const data=await response.json(); if(!response.ok || data.error) throw new Error(data.error || `Request failed (${response.status})`); return data;
@@ -33,9 +57,25 @@ async function changeSilent(silent){await action(async()=>{if(!silent){monitorPl
 
 $('unmute-current').onclick=()=>{monitorPlayer.pause();player.pause();$('monitor-preview').hidden=true;changeSilent(!(state?.output?.silent ?? true));};
 function closeBefore(){monitorPlayer.pause();$('monitor-preview').hidden=true;$('monitor-before').textContent='Before';}
-$('monitor-before').onclick=()=>action(async()=>{if(!$('monitor-preview').hidden){closeBefore();return;}const p=state?.previews?.before;if(!p)return;player.pause();state.output=await api('/api/output',{silent:true,equal:$('current-equal').checked});updateCurrentMatch(state.output.match);const src=state.output.match?.ready?state.output.match.before_url:`/api/preview-audio?which=before&id=${encodeURIComponent(p.id)}`;if(monitorPlayer.dataset.source!==src){monitorPlayer.src=src;monitorPlayer.dataset.source=src;}$('monitor-preview').hidden=false;await monitorPlayer.play().catch(()=>{});});
-function updateCurrentMatch(match){$('current-equal-status').textContent=!$('current-equal').checked?'Original listening levels.':match?.ready?`Matched listening level · ${match.target_lufs.toFixed(1)} LUFS. Current uses the latest passage measurement (approximate).`:match?.reason || 'Matching will use the next available Current measurement.';}
-$('current-equal').onchange=()=>action(async()=>{const playing=!monitorPlayer.paused,position=monitorPlayer.currentTime;state.output=await api('/api/output',{silent:state.output?.silent!==false,equal:$('current-equal').checked});updateCurrentMatch(state.output.match);if(!$('monitor-preview').hidden && state.previews?.before){const p=state.previews.before;const src=state.output.match?.ready?state.output.match.before_url:`/api/preview-audio?which=before&id=${encodeURIComponent(p.id)}`;monitorPlayer.src=src;monitorPlayer.dataset.source=src;monitorPlayer.volume=1;monitorPlayer.onloadedmetadata=()=>{monitorPlayer.currentTime=Math.min(position,monitorPlayer.duration-.1);};if(playing)await monitorPlayer.play();}});
+function beforeSource(preview,match){
+ if(match?.ready)return match.before_url;
+ const equal=!monitoringRun() && $('current-equal').checked && state.loudness_match?.ready;
+ return `/api/preview-audio?which=before&id=${encodeURIComponent(preview.id)}${equal?'&equal=1':''}`;
+}
+$('monitor-before').onclick=()=>action(async()=>{
+ if(!$('monitor-preview').hidden){closeBefore();return;}
+ const p=state?.previews?.before;
+ if(!p)return;
+ player.pause();
+ const match=await previewOutput(true,$('current-equal').checked);
+ updateCurrentMatch(match);
+ const src=beforeSource(p,match);
+ if(monitorPlayer.dataset.source!==src){monitorPlayer.src=src;monitorPlayer.dataset.source=src;}
+ $('monitor-preview').hidden=false;
+ await monitorPlayer.play().catch(()=>{});
+});
+function updateCurrentMatch(match){$('current-equal-status').textContent=!$('current-equal').checked?'Original listening levels.':!monitoringRun()?(state.loudness_match?.ready?'Matched to the saved After preview.':'Original listening levels.'):match?.ready?`Matched listening level · ${match.target_lufs.toFixed(1)} LUFS. Current uses the latest passage measurement (approximate).`:match?.reason || 'Matching will use the next available Current measurement.';}
+$('current-equal').onchange=()=>action(async()=>{const playing=!monitorPlayer.paused,position=monitorPlayer.currentTime;const match=await previewOutput(state.output?.silent!==false,$('current-equal').checked);updateCurrentMatch(match);if(!$('monitor-preview').hidden && state.previews?.before){const src=beforeSource(state.previews.before,match);monitorPlayer.src=src;monitorPlayer.dataset.source=src;monitorPlayer.volume=1;monitorPlayer.onloadedmetadata=()=>{monitorPlayer.currentTime=Math.min(position,monitorPlayer.duration-.1);};if(playing)await monitorPlayer.play();}});
 $('description').oninput=$('mode').onchange=()=>{dirty=true;$('save-project').disabled=false;};
 $('save-project').onclick=()=>action(async()=>{const body={description:$('description').value};if(!state?.active)body.mode=$('mode').value;const r=await api('/api/project',body);dirty=false;if(state?.active)message(r.applies==='next_step'?'Goal saved. MARA uses it at the next planning step.':'Goal saved. This running version picks it up on resume or on the next run.');else{show('analysis');if(canAnalyse())await api('/api/analyse',runBody({reference_mode:'discover'}));}});
 let plannerSettings, plannerDrafts={}, editingProvider;

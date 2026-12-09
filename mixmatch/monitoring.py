@@ -69,7 +69,7 @@ def disconnect(live, folder=None):
             raise RuntimeError("Live did not disconnect the hardware output.")
         # Keep the original route recoverable even if the Live bridge reloads.
         restore = (_route(folder) if master.get("output") == "Sends Only" else None) or result.get("restore")
-        if folder and restore:
+        if folder and restore and restore.get("type") != "Sends Only":
             import os
             import uuid
             path = Path(folder) / "output-route.json"
@@ -84,8 +84,10 @@ def reconnect(live, folder=None):
     if master.get("output") is not None:
         restore = _route(folder) if master.get("output") == "Sends Only" else None
         result = live.request("preview_output", muted=False, restore=restore)
-        if result.get("muted"):
-            raise RuntimeError("Live did not restore the hardware output.")
+        if (result.get("muted") or result.get("type") == "Sends Only"
+                or restore and (result.get("type") != restore["type"]
+                                or restore.get("channel") and result.get("channel") != restore["channel"])):
+            raise RuntimeError("Live did not restore the hardware output. Check Main → Audio To in Live.")
         if folder:
             (Path(folder) / "output-route.json").unlink(missing_ok=True)
 

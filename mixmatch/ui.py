@@ -1050,21 +1050,27 @@ def make_handler(runner: Runner, watcher: "DownloadWatcher | None" = None, live_
                         os.path.join(runner.workdir, "runs"), body.get("run_id"), body.get("action")))
                 if self.path == "/api/output":
                     from .live_client import LiveClient
-                    from .live_identity import document_path
-                    from . import monitoring
+                    from . import monitoring, workflow
 
                     if pinned_project is not None and body.get("current") is not True:
                         raise ValueError("Switch back to the connected Live project to change its output.")
                     if not isinstance(body.get("silent"), bool):
                         raise ValueError("Choose whether Live output should be silent.")
-                    song = songs.current(runner.root) or {}
-                    live = LiveClient(timeout=4).connect()
-                    try:
-                        from .live_identity import matches_project
-                        if not matches_project(live.get_set(), song):
-                            raise ValueError("Live has a different project open; output was not changed.")
-                        with ab_lock:
-                            folder = os.path.join(runner.workdir, "runs")
+                    with ab_lock:
+                        folder = os.path.join(runner.workdir, "runs")
+                        # Stale preview requests should finish without touching the open Live set.
+                        if "monitor_run" in body or body.get("current") is True:
+                            run = workflow.read(folder)
+                            if (run.get("status") not in {"preparing", "analysing", "reviewing", "mixing"}
+                                    or body.get("monitor_run", run.get("id")) != run.get("id")
+                                    or not (runner.running() or run_process_alive())):
+                                return self._send(200, {"skipped": True})
+                        song = songs.current(runner.root) or {}
+                        live = LiveClient(timeout=4).connect()
+                        try:
+                            from .live_identity import matches_project
+                            if not matches_project(live.get_set(), song):
+                                raise ValueError("Live has a different project open; output was not changed.")
                             match = None
                             if body.get("equal") is True:
                                 from . import live_match
@@ -1078,9 +1084,9 @@ def make_handler(runner: Runner, watcher: "DownloadWatcher | None" = None, live_
                                 match["current_fader_db"] if match and match.get("ready") else None)
                             result["match"] = match
                             output.value, output.reachable, output.at = result, True, time.time()
-                        return self._send(200, result)
-                    finally:
-                        live.close()
+                            return self._send(200, result)
+                        finally:
+                            live.close()
                 if self.path == "/api/setup/planner":
                     from .planner_settings import save
                     return self._send(200, {"settings": save(body.get("provider"), body.get("model", ""), body.get("base_url", ""), body.get("key", "")), "applies": "next_run"})
@@ -1720,18 +1726,19 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) appl
 $("theme").onclick = () => { theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]; applyTheme(theme);
   try { localStorage.setItem("mm_theme", theme); } catch {} };
 const OPTS = ["silent", "quick", "audit"];
-let runActive = false, outputPending = false;
+let monitorRun = null, outputPending = false;
 try { const saved = JSON.parse(localStorage.getItem("mm_opts") || "{}");   // remembered per browser, a convenience
   for (const k of OPTS) if (k in saved) $(k).checked = saved[k]; } catch {}
 for (const k of OPTS) $(k).addEventListener("change", () => {
   try { localStorage.setItem("mm_opts", JSON.stringify(Object.fromEntries(OPTS.map(o => [o, $(o).checked])))); } catch {} });
 $("silent").addEventListener("change", async () => {
-  if (!runActive) return;
+  if (!monitorRun) return;
   const requested = $("silent").checked;
   outputPending = true; $("silent").disabled = true;
   $("output_hint").textContent = "Changing Live output …";
   try {
-    const result = await post("/api/output", {silent: requested});
+    const result = await post("/api/output", {silent: requested, monitor_run: monitorRun});
+    if (result.skipped) return;
     $("silent").checked = result.error ? !requested : result.silent;
     $("output_hint").textContent = result.error || (result.silent ? "Live output is muted." : `Live output is audible · Main ${result.display}`);
   } catch {
@@ -1988,7 +1995,7 @@ async function tick() {
   }
   if (displayedProject !== undefined && displayedProject !== s.project_id) { location.reload(); return; }
   displayedProject = s.project_id;
-  runActive = s.active;
+  monitorRun = s.active && ["preparing","analysing","reviewing","mixing"].includes(s.workflow?.status) ? s.workflow.id : null;
   if (!s.active) { $("stop").disabled = false; $("stop").textContent = "Pause"; }
   if (!outputPending) {
     if (s.active && typeof s.output?.silent === "boolean") {

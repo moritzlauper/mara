@@ -165,6 +165,13 @@ def test_running_ui_accepts_output_toggle_without_stopping_run(tmp_path, monkeyp
                                          headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(request) as response:
             assert json.load(response)["silent"] is False
+        run_id = workflow.read(folder)["id"]
+        for status, requested_run in [("mixing", "older-run"), ("finalizing", run_id), ("finished", run_id)]:
+            workflow.update(status=status)
+            late = urllib.request.Request(request.full_url, data=json.dumps(
+                {"silent": True, "monitor_run": requested_run}).encode())
+            with urllib.request.urlopen(late) as response:
+                assert json.load(response) == {"skipped": True}
         assert runner.running()
         assert monitoring.main_volume(live.get_set())["value"] == original
     finally:

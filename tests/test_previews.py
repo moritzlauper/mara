@@ -161,6 +161,28 @@ def test_preview_does_not_reconnect_an_output_muted_before_recording(tmp_path, m
         workflow.end()
 
 
+def test_finish_requires_hardware_route_even_if_bridge_reports_unmuted(tmp_path, monkeypatch):
+    from mixmatch import monitoring
+
+    song, live, _ = prepared(tmp_path)
+    monitoring.disconnect(live, tmp_path)
+    route = tmp_path / "output-route.json"
+    saved = route.read_text()
+    request = live.request
+    def disconnected(cmd, **kw):
+        if cmd == "preview_output" and kw.get("muted") is False:
+            return {"muted": False, "type": "Sends Only", "channel": ""}
+        return request(cmd, **kw)
+    monkeypatch.setattr(live, "request", disconnected)
+    with pytest.raises(RuntimeError, match="hardware output"):
+        monitoring.finish(live, tmp_path)
+    assert route.read_text() == saved
+    monkeypatch.setattr(live, "request", request)
+    monitoring.finish(live, tmp_path)
+    assert not monitoring.status(live)["silent"]
+    assert song.master_track.output_routing_channel.display_name == "3/4"
+
+
 def test_player_serves_audio_with_seeking_while_run_is_active_and_blind_is_hidden(tmp_path, monkeypatch):
     folder = tmp_path / "runs"
     folder.mkdir()
